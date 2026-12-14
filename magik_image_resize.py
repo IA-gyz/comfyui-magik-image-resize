@@ -13,18 +13,19 @@ import logging
 import math
 
 import torch
+import torch.nn.functional as F
 
 import comfy.model_management as model_management
 from comfy.utils import common_upscale
 
 try:
     from nodes import MAX_RESOLUTION
-except ImportError:
+except Exception:  # any import failure outside a server context; fallback verified against core
     MAX_RESOLUTION = 16384
 
 try:
     from server import PromptServer
-except ImportError:
+except Exception:
     PromptServer = None
 
 from comfy_api.latest import io
@@ -121,7 +122,7 @@ dimension, that dimension is cropped instead of padded.
 
     @staticmethod
     def _normalize_mask(mask, H, W):
-        """Drop ComfyUI's 64x64 placeholder mask, and resize a real mask to match the image."""
+        """Drop ComfyUI's 64x64 placeholder mask, and bilinearly resize a real mask to match the image."""
         if mask is None:
             return None
         if mask.shape[-2:] == (64, 64) and (H != 64 or W != 64):
@@ -134,7 +135,10 @@ dimension, that dimension is cropped instead of padded.
     def _resolve_device(device, upscale_method):
         if device == "gpu":
             if upscale_method == "lanczos":
-                raise ValueError("Lanczos is not supported on the GPU")
+                raise ValueError(
+                    "Lanczos is processed on the CPU inside ComfyUI; using device=gpu would only add "
+                    "a GPU-to-CPU roundtrip. Set device=cpu to use lanczos."
+                )
             return model_management.get_torch_device()
         return torch.device("cpu")
 
@@ -273,6 +277,14 @@ dimension, that dimension is cropped instead of padded.
         B, H, W, C = image.shape
 
         mask = cls._normalize_mask(mask, H, W)
+        if mask is not None and mask.shape[0] != B:
+            if mask.shape[0] == 1:
+                mask = mask.expand(B, -1, -1)  # broadcast a single-image mask across the batch
+            else:
+                raise ValueError(
+                    f"mask batch size ({mask.shape[0]}) does not match image batch size ({B}); "
+                    "expected a matching or single-image mask"
+                )
         device = cls._resolve_device(device, upscale_method)
 
         if keep_proportion == cls.OUTPAINT_MODE:
@@ -313,6 +325,19 @@ dimension, that dimension is cropped instead of padded.
 
         fit_width, fit_height = cls._compute_target_size(W, H, width, height, keep_proportion, target_megapixels, edge_direction)
 
+        if divisible_by > 1:
+            # Round dimensions down to a multiple of divisible_by (never below one step).
+            # In pad modes the target is rounded first, so padding computed against the
+            # rounded fit lands the canvas exactly on the rounded target.
+            if is_pad_mode:
+                # 0 means "auto" (no padding on that axis); leave it alone.
+                if width > 0:
+                    width = max(width - width % divisible_by, divisible_by)
+                if height > 0:
+                    height = max(height - height % divisible_by, divisible_by)
+            fit_width = max(fit_width - fit_width % divisible_by, divisible_by)
+            fit_height = max(fit_height - fit_height % divisible_by, divisible_by)
+
         pad_left = pad_right = pad_top = pad_bottom = 0
         if is_pad_mode:
             pad_left, pad_right, pad_top, pad_bottom = cls._compute_padding(
@@ -320,10 +345,6 @@ dimension, that dimension is cropped instead of padded.
             )
 
         width, height = fit_width, fit_height
-
-        if divisible_by > 1:
-            width -= width % divisible_by
-            height -= height % divisible_by
 
         if per_batch != 0 and B > per_batch:
             try:
@@ -336,7 +357,7 @@ dimension, that dimension is cropped instead of padded.
             except Exception:
                 pass
 
-        nvvfx_sr, nvvfx_ctx = cls._setup_rtx_vsr(upscale_method, width, height)
+        nvvfx_sr, nvvfx_ctx, vsr_device = cls._setup_rtx_vsr(upscale_method, width, height, C)
 
         def _process_subbatch(in_image, in_mask):
             out_image = in_image if in_image.device == device else in_image.to(device)
@@ -345,32 +366,46 @@ dimension, that dimension is cropped instead of padded.
             if keep_proportion == "crop":
                 out_image, out_mask = cls._crop_to_aspect(out_image, out_mask, width, height, crop_position)
 
-            out_image, out_mask = cls._upscale(out_image, out_mask, width, height, upscale_method, nvvfx_sr)
+            out_image, out_mask = cls._upscale(out_image, out_mask, width, height, upscale_method, nvvfx_sr, vsr_device)
 
             if is_pad_mode and (pad_left or pad_right or pad_top or pad_bottom):
                 out_image, out_mask = cls._pad_result(
                     out_image, out_mask, pad_left, pad_right, pad_top, pad_bottom,
-                    divisible_by, pad_color, keep_proportion, pillarbox_blur,
+                    pad_color, keep_proportion, pillarbox_blur,
                 )
 
             return out_image, out_mask
 
-        if per_batch == 0 or B <= per_batch:
-            out_image, out_mask = _process_subbatch(image, mask)
-        else:
-            out_image, out_mask = cls._process_in_chunks(image, mask, per_batch, _process_subbatch, unique_id)
-
-        if nvvfx_ctx is not None:
-            nvvfx_ctx.__exit__(None, None, None)
+        try:
+            if per_batch == 0 or B <= per_batch:
+                out_image, out_mask = _process_subbatch(image, mask)
+            else:
+                out_image, out_mask = cls._process_in_chunks(image, mask, per_batch, _process_subbatch, unique_id)
+        finally:
+            # Release the VSR effect deterministically, even if processing raised.
+            if nvvfx_ctx is not None:
+                nvvfx_ctx.__exit__(None, None, None)
 
         return out_image, out_mask
 
     # --------------------------------------------------------- sub-helpers
 
     @staticmethod
-    def _setup_rtx_vsr(upscale_method, width, height):
+    def _setup_rtx_vsr(upscale_method, width, height, channels):
         if upscale_method != "nvidia_rtx_vsr":
-            return None, None
+            return None, None, None
+        # The SDK's RGB8 path only accepts (3, H, W) frames; 4-channel images are
+        # handled by splitting the alpha off in _upscale (like the NVIDIA reference node).
+        if channels not in (3, 4):
+            raise ValueError(
+                f"nvidia_rtx_vsr requires 3 or 4 channel images (got {channels}); "
+                "convert the image to RGB/RGBA first."
+            )
+        # Resolve through ComfyUI so --cuda-device / multi-GPU selections are honoured.
+        vsr_device = model_management.get_torch_device()
+        if vsr_device.type != "cuda":
+            raise RuntimeError("NVIDIA RTX Video Super Resolution requires a CUDA device.")
+        device_index = vsr_device.index if vsr_device.index is not None else torch.cuda.current_device()
         try:
             import nvvfx
         except ImportError:
@@ -378,24 +413,44 @@ dimension, that dimension is cropped instead of padded.
                 "NVIDIA RTX Video Super Resolution is not available. "
                 "Please install the nvidia-vfx library and ensure you have a compatible NVIDIA GPU."
             )
-        nvvfx_ctx = nvvfx.VideoSuperRes(nvvfx.effects.QualityLevel.ULTRA)
+        nvvfx_ctx = nvvfx.VideoSuperRes(nvvfx.effects.QualityLevel.ULTRA, device=device_index)
         nvvfx_sr = nvvfx_ctx.__enter__()
         nvvfx_sr.output_width = max(8, round(width / 8) * 8)
         nvvfx_sr.output_height = max(8, round(height / 8) * 8)
         nvvfx_sr.load()
-        return nvvfx_sr, nvvfx_ctx
+        return nvvfx_sr, nvvfx_ctx, vsr_device
 
     @staticmethod
-    def _upscale(out_image, out_mask, width, height, upscale_method, nvvfx_sr):
+    def _upscale(out_image, out_mask, width, height, upscale_method, nvvfx_sr, vsr_device=None):
         if upscale_method == "nvidia_rtx_vsr":
-            frames_chw = out_image.movedim(-1, 1).cuda().contiguous()
+            # The SDK upscales RGB only; keep any alpha channel aside and merge it back
+            # after (bilinear-upscaled to the VSR output size), like the NVIDIA reference node.
+            has_alpha = out_image.shape[-1] == 4
+            alpha = out_image[..., 3:4] if has_alpha else None
+            rgb = out_image[..., :3] if has_alpha else out_image
+
+            frames_chw = rgb.movedim(-1, 1).to(vsr_device).contiguous()
             upscaled_frames = [
                 torch.from_dlpack(nvvfx_sr.run(frames_chw[j]).image).clone()
                 for j in range(frames_chw.shape[0])
             ]
             out_image = torch.stack(upscaled_frames, dim=0).movedim(1, -1).cpu()
+
+            if alpha is not None:
+                alpha_up = F.interpolate(
+                    alpha.movedim(-1, 1),
+                    size=(out_image.shape[1], out_image.shape[2]),
+                    mode="bilinear",
+                    align_corners=False,
+                ).movedim(1, -1)
+                out_image = torch.cat((out_image, alpha_up), dim=-1)
+
             if out_mask is not None:
-                out_mask = common_upscale(out_mask.unsqueeze(1), width, height, "bilinear", crop="disabled").squeeze(1)
+                # Match the mask to the actual VSR output size (rounded to a multiple
+                # of 8 by the SDK), not the pre-rounding requested dimensions.
+                out_mask = common_upscale(
+                    out_mask.unsqueeze(1), out_image.shape[2], out_image.shape[1], "bilinear", crop="disabled"
+                ).squeeze(1)
             return out_image, out_mask
 
         out_image = common_upscale(out_image.movedim(-1, 1), width, height, upscale_method, crop="disabled").movedim(1, -1)
@@ -410,27 +465,17 @@ dimension, that dimension is cropped instead of padded.
 
     @staticmethod
     def _pad_result(out_image, out_mask, pad_left, pad_right, pad_top, pad_bottom,
-                     divisible_by, pad_color, keep_proportion, pillarbox_blur):
-        width = out_image.shape[-2]
-        height = out_image.shape[-3]
-        padded_width = width + pad_left + pad_right
-        padded_height = height + pad_top + pad_bottom
-
-        if divisible_by > 1:
-            width_remainder = padded_width % divisible_by
-            height_remainder = padded_height % divisible_by
-            if width_remainder > 0:
-                pad_right += divisible_by - width_remainder
-            if height_remainder > 0:
-                pad_bottom += divisible_by - height_remainder
-
+                     pad_color, keep_proportion, pillarbox_blur):
+        # Padding is computed upstream against dimensions already rounded to a
+        # multiple of divisible_by, so the padded canvas lands exactly on the
+        # rounded target size - no further alignment adjustment is needed here.
         pad_mode = (
             "pillarbox_blur" if pillarbox_blur else
             "edge" if keep_proportion == "pad_edge" else
             "edge_pixel" if keep_proportion == "pad_edge_pixel" else
             "color"
         )
-        return ImagePad.pad(out_image, pad_left, pad_right, pad_top, pad_bottom, 0, pad_color, pad_mode, mask=out_mask)
+        return ImagePad.pad(out_image, pad_left, pad_right, pad_top, pad_bottom, pad_color, pad_mode, mask=out_mask)
 
     @classmethod
     def _process_in_chunks(cls, image, mask, per_batch, process_fn, unique_id):
@@ -482,10 +527,13 @@ dimension, that dimension is cropped instead of padded.
         target_height = height if height != 0 else H
 
         if divisible_by > 1:
-            target_width -= target_width % divisible_by
-            target_height -= target_height % divisible_by
-        target_width = max(target_width, 1)
-        target_height = max(target_height, 1)
+            # Same rounding contract as the standard path: round down to a multiple
+            # of divisible_by, never below one step (so the canvas stays aligned).
+            target_width = max(target_width - target_width % divisible_by, divisible_by)
+            target_height = max(target_height - target_height % divisible_by, divisible_by)
+        else:
+            target_width = max(target_width, 1)
+            target_height = max(target_height, 1)
 
         pad_left, pad_right, pad_top, pad_bottom = cls._compute_padding(
             target_width, target_height, W, H, crop_position

@@ -16,18 +16,14 @@ import torch.nn.functional as F
 
 class ImagePad:
     @staticmethod
-    def pad(image, left, right, top, bottom, extra_padding=0, color="0, 0, 0", mode="color", mask=None):
+    def pad(image, left, right, top, bottom, color="0, 0, 0", mode="color", mask=None):
         """
         image: (B, H, W, C) float tensor in [0, 1]
         mask:  (B, H, W) float tensor, or None
         Returns (image, mask) with mask staying None if it came in as None.
+        Negative amounts are clamped to 0 (a fit larger than the canvas is left unpadded).
         """
-        left, right, top, bottom = (
-            max(left + extra_padding, 0),
-            max(right + extra_padding, 0),
-            max(top + extra_padding, 0),
-            max(bottom + extra_padding, 0),
-        )
+        left, right, top, bottom = max(left, 0), max(right, 0), max(top, 0), max(bottom, 0)
 
         if left == 0 and right == 0 and top == 0 and bottom == 0:
             return image, mask
@@ -77,13 +73,16 @@ class ImagePad:
 
     @staticmethod
     def _box_blur(image_bchw, radius=8):
-        """Cheap separable box blur, no external deps."""
+        """Cheap separable box blur, no external deps.
+
+        Replicate-pads instead of zero-padding so canvas borders do not darken.
+        """
         if radius <= 0:
             return image_bchw
         k = radius * 2 + 1
         channels = image_bchw.shape[1]
         weight_h = image_bchw.new_ones((channels, 1, 1, k)) / k
         weight_v = image_bchw.new_ones((channels, 1, k, 1)) / k
-        blurred = F.conv2d(image_bchw, weight_h, padding=(0, radius), groups=channels)
-        blurred = F.conv2d(blurred, weight_v, padding=(radius, 0), groups=channels)
+        blurred = F.conv2d(F.pad(image_bchw, (radius, radius, 0, 0), mode="replicate"), weight_h, groups=channels)
+        blurred = F.conv2d(F.pad(blurred, (0, 0, radius, radius), mode="replicate"), weight_v, groups=channels)
         return blurred
