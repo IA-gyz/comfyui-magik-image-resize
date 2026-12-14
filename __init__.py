@@ -1,4 +1,8 @@
-from typing_extensions import override
+try:
+    from typing import override  # Python 3.12+
+except ImportError:
+    from typing_extensions import override
+
 from comfy_api.latest import ComfyExtension, io
 
 from .magik_image_resize import MagikImageResize
