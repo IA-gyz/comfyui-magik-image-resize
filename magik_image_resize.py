@@ -13,6 +13,7 @@ import logging
 import math
 
 import torch
+import contextlib
 import torch.nn.functional as F
 
 import comfy.model_management as model_management
@@ -358,6 +359,7 @@ dimension, that dimension is cropped instead of padded.
                 pass
 
         nvvfx_sr, nvvfx_ctx, vsr_device = cls._setup_rtx_vsr(upscale_method, width, height, C)
+        _vsr_ctx_stack = []
 
         def _process_subbatch(in_image, in_mask):
             out_image = in_image if in_image.device == device else in_image.to(device)
@@ -366,7 +368,16 @@ dimension, that dimension is cropped instead of padded.
             if keep_proportion == "crop":
                 out_image, out_mask = cls._crop_to_aspect(out_image, out_mask, width, height, crop_position)
 
-            out_image, out_mask = cls._upscale(out_image, out_mask, width, height, upscale_method, nvvfx_sr, vsr_device)
+            active_sr = nvvfx_sr
+            if nvvfx_ctx is not None:
+                # Enter the effect inside the CUDA-device context and keep it
+                # open for the whole VSR path (reference ComfyUI_Nvidia_VFX_Nodes
+                # style), so deterministic cleanup happens even on exceptions.
+                _ctx_cm = contextlib.ExitStack()
+                _vsr_ctx_stack.append(_ctx_cm)
+                _ctx_cm.enter_context(torch.cuda.device(vsr_device))
+                active_sr = _ctx_cm.enter_context(nvvfx_ctx)
+            out_image, out_mask = cls._upscale(out_image, out_mask, width, height, upscale_method, active_sr, vsr_device)
 
             if is_pad_mode and (pad_left or pad_right or pad_top or pad_bottom):
                 out_image, out_mask = cls._pad_result(
@@ -382,9 +393,10 @@ dimension, that dimension is cropped instead of padded.
             else:
                 out_image, out_mask = cls._process_in_chunks(image, mask, per_batch, _process_subbatch, unique_id)
         finally:
-            # Release the VSR effect deterministically, even if processing raised.
-            if nvvfx_ctx is not None:
-                nvvfx_ctx.__exit__(None, None, None)
+            # Release the VSR effect (and pop the CUDA-device context)
+            # deterministically, even if processing raised.
+            while _vsr_ctx_stack:
+                _vsr_ctx_stack.pop().close()
 
         return out_image, out_mask
 
@@ -413,7 +425,7 @@ dimension, that dimension is cropped instead of padded.
                 "NVIDIA RTX Video Super Resolution is not available. "
                 "Please install the nvidia-vfx library and ensure you have a compatible NVIDIA GPU."
             )
-        nvvfx_ctx = nvvfx.VideoSuperRes(nvvfx.effects.QualityLevel.ULTRA, device=device_index)
+        nvvfx_ctx = nvvfx.VideoSuperRes(quality=nvvfx.QualityLevel.ULTRA, device=device_index)
         nvvfx_sr = nvvfx_ctx.__enter__()
         nvvfx_sr.output_width = max(8, round(width / 8) * 8)
         nvvfx_sr.output_height = max(8, round(height / 8) * 8)
@@ -429,7 +441,7 @@ dimension, that dimension is cropped instead of padded.
             alpha = out_image[..., 3:4] if has_alpha else None
             rgb = out_image[..., :3] if has_alpha else out_image
 
-            frames_chw = rgb.movedim(-1, 1).to(vsr_device).contiguous()
+            frames_chw = rgb.movedim(-1, 1).to(device=vsr_device, dtype=torch.float32).contiguous()
             upscaled_frames = [
                 torch.from_dlpack(nvvfx_sr.run(frames_chw[j]).image).clone()
                 for j in range(frames_chw.shape[0])
@@ -438,7 +450,11 @@ dimension, that dimension is cropped instead of padded.
 
             if alpha is not None:
                 alpha_up = F.interpolate(
-                    alpha.movedim(-1, 1),
+                    # Interpolate on the destination device: out_image has been
+                    # moved back to CPU above, while `alpha` may still live on
+                    # the CUDA VSR device (F.interpolate requires both tensors
+                    # on the same device).
+                    alpha.movedim(-1, 1).to(out_image.device),
                     size=(out_image.shape[1], out_image.shape[2]),
                     mode="bilinear",
                     align_corners=False,

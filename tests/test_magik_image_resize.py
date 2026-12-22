@@ -23,16 +23,23 @@ Coverage:
   mask synchronization, chunked batches, and the divisible_by rounding
   contract (including regressions for the pad-mode overshoot).
 - VSR setup-level behavior with a fake nvvfx module: output-size rounding,
-  channel guard, CUDA-device guard/resolution, ImportError path.
+  channel guard, CUDA-device guard/resolution, ImportError path. The fake
+  mirrors the public API shape of the production reference
+  ComfyUI_Nvidia_VFX_Nodes (top-level ``nvvfx.QualityLevel``, keyword
+  constructor args) so the SDK-usage alignment is asserted.
+- ``_upscale`` VSR branch against a fake effect that doubles each frame on
+  CPU: RGBA device-mismatch regression, RGB shape contract, and mask
+  resync to the 8-rounded VSR output size.
 
-Not covered here: the ``nvidia_rtx_vsr`` frame loop end-to-end (requires a
-CUDA GPU + the nvvfx runtime), including deterministic effect cleanup on
-exceptions. The setup-level behavior is covered with a fake nvvfx module;
-the frame loop itself was validated against the installed nvvfx package API
-contract and the production ComfyUI_Nvidia_VFX_Nodes reference.
+Not covered here: the ``nvidia_rtx_vsr`` frame loop end-to-end on real
+hardware (requires a CUDA GPU + the real nvvfx runtime), including the
+native ``torch.cuda.device`` context behavior on a CUDA-only build and
+deterministic effect cleanup on exceptions in the real SDK. The fake-effect
+tests below run the same code path with a CPU-resolved device.
 """
 
 import asyncio
+import contextlib
 import importlib
 import sys
 import types
@@ -81,11 +88,53 @@ N.hidden = types.SimpleNamespace(unique_id=None)
 
 # --- fake nvvfx for VSR setup-level tests -----------------------------------
 
-def _install_fake_nvvfx():
+# QualityLevel mirrors the real nvvfx enum: members accessible both as
+# attributes and by name (nvvfx.QualityLevel["ULTRA"]), like the production
+# reference does (ComfyUI_Nvidia_VFX_Nodes/__init__.py).
+class _FakeQualityLevel:
+    ULTRA = "ULTRA"
+    HIGH = "HIGH"
+
+    @classmethod
+    def __members__(cls):
+        return {"ULTRA": cls.ULTRA, "HIGH": cls.HIGH}
+
+    @classmethod
+    def __getitem__(cls, key):
+        return getattr(cls, key)
+
+
+def _install_fake_nvvfx(with_run=False):
+    """Install a fake nvvfx module.
+
+    ``with_run=True`` adds a deterministic ``run()`` that doubles each frame
+    (H, W, C) -> (2H, 2W, C), enough to exercise the _upscale VSR branch
+    (RGB/RGBA device contracts, mask resync) without a GPU.
+    """
     nvvfx = types.ModuleType("nvvfx")
-    effects = types.ModuleType("nvvfx.effects")
-    effects.QualityLevel = type("QualityLevel", (), {"ULTRA": 4, "HIGH": 3})
-    nvvfx.effects = effects
+    nvvfx.QualityLevel = _FakeQualityLevel
+
+    class FakeRunResult:
+        """Mimics the SDK result: .image is dlpack-exportable (consumed once,
+        like a real capsule — the pack clones immediately after from_dlpack).
+        """
+
+        def __init__(self, tensor):
+            self._tensor = tensor
+            self._consumed = False
+
+        @property
+        def image(self):
+            return self
+
+        def __dlpack__(self, *args, **kwargs):
+            if self._consumed:
+                raise RuntimeError("dlpack capsule already consumed")
+            self._consumed = True
+            return self._tensor.__dlpack__(*args, **kwargs)
+
+        def __dlpack_device__(self):
+            return self._tensor.__dlpack_device__()
 
     class FakeVideoSuperRes:
         def __init__(self, quality=None, **kwargs):
@@ -104,14 +153,23 @@ def _install_fake_nvvfx():
         def load(self):
             self.loaded = True
 
+        def run(self, frame_chw):
+            if not with_run:
+                raise RuntimeError("fake nvvfx installed without run()")
+            c, h, w = frame_chw.shape
+            doubled = torch.zeros((c, h * 2, w * 2), dtype=frame_chw.dtype)
+            doubled[:, ::2, ::2] = frame_chw
+            # per-frame layout matches the real SDK dlpack export: (C, H, W)
+            # (the reference node moves axis 0 -> -1 per frame; the pack
+            # stacks then moves axis 1 -> -1).
+            return FakeRunResult(doubled.contiguous())
+
     nvvfx.VideoSuperRes = FakeVideoSuperRes
     sys.modules["nvvfx"] = nvvfx
-    sys.modules["nvvfx.effects"] = effects
 
 
 def _remove_fake_nvvfx():
     sys.modules.pop("nvvfx", None)
-    sys.modules.pop("nvvfx.effects", None)
 
 
 # --- test cases --------------------------------------------------------------
@@ -347,6 +405,9 @@ class VsrSetupTests(unittest.TestCase):
         self.assertTrue(sr.loaded)
         self.assertEqual(dev.type, "cuda")
         self.assertEqual(sr.kwargs.get("device"), 0)  # --cuda-device plumbing
+        # SDK usage aligned with the production reference: QualityLevel from
+        # the top-level nvvfx namespace, passed as a keyword argument.
+        self.assertIs(sr.quality, sys.modules["nvvfx"].QualityLevel.ULTRA)
         self.assertFalse(ctx.__exit__(None, None, None))
 
     def test_minimum_output_size(self):
@@ -379,6 +440,62 @@ class VsrSetupTests(unittest.TestCase):
 
     def test_non_vsr_method_returns_none(self):
         self.assertEqual(N._setup_rtx_vsr("bilinear", 8, 8, 3), (None, None, None))
+
+
+class VsrUpscaleTests(unittest.TestCase):
+    """_upscale VSR branch against a deterministic fake effect (CPU-only).
+
+    _setup_rtx_vsr legitimately requires a CUDA device (VsrSetupTests
+    covers that guard), so these tests build the fake effect/context the
+    same way and resolve the "effect device" to CPU (mocking
+    torch.cuda.device), exercising the real _upscale code path — including
+    the RGBA device-mismatch regression — without a GPU.
+    """
+
+    def setUp(self):
+        _install_fake_nvvfx(with_run=True)
+        self._patch = mock.patch.object(torch.cuda, "device", lambda d: contextlib.nullcontext())
+        self._patch.start()
+
+    def tearDown(self):
+        self._patch.stop()
+        _remove_fake_nvvfx()
+
+    def _run(self, image, in_mask=None):
+        import nvvfx
+        vsr_device = torch.device("cpu")
+        nvvfx_ctx = nvvfx.VideoSuperRes(quality=nvvfx.QualityLevel.ULTRA, device=0)
+        stack = contextlib.ExitStack()
+        stack.enter_context(torch.cuda.device(vsr_device))
+        sr = stack.enter_context(nvvfx_ctx)
+        try:
+            return N._upscale(image, in_mask, image.shape[2], image.shape[1], "nvidia_rtx_vsr", sr, vsr_device)
+        finally:
+            stack.close()
+
+    def test_rgba_upscales_without_device_mismatch(self):
+        # Regression: out_image was moved to CPU but the alpha interpolation
+        # ran on the (CUDA) effect device, and torch.cat raised a mismatch.
+        # On this CPU-resolved fake the same code path must not raise and
+        # must return 4 channels at double resolution.
+        img = torch.rand(1, 16, 24, 4)
+        out, _ = self._run(img)
+        self.assertEqual(out.shape, (1, 32, 48, 4))
+        self.assertEqual(out.device.type, "cpu")
+
+    def test_rgb_shape_contract(self):
+        img = torch.rand(2, 16, 24, 3)
+        out, out_mask = self._run(img)
+        self.assertEqual(out.shape, (2, 32, 48, 3))
+        self.assertIsNone(out_mask)
+
+    def test_mask_resynced_to_8_rounded_output(self):
+        img = torch.rand(1, 16, 24, 3)
+        in_mask = torch.full((1, 16, 24), 0.5)
+        out, out_mask = self._run(img, in_mask)
+        # mask follows the VSR output size (32x48), not the requested 2x dims
+        self.assertEqual(out_mask.shape, (1, 32, 48))
+        self.assertTrue(torch.allclose(out_mask, torch.full((1, 32, 48), 0.5), atol=1e-6))
 
 
 class ExecuteTests(unittest.TestCase):
